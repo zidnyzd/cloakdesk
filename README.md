@@ -229,6 +229,23 @@ Indikator status pada bagian kanan topbar akan otomatis berubah menjadi hijau (*
 
 ---
 
+## Stabilitas GPU pada Host Multi-GPU
+
+Pada host Linux dengan lebih dari satu GPU (misalnya iGPU aktif pada display bersama dGPU terpasang), CloakDesk secara bawaan mengaktifkan dua variabel lingkungan kunci Mesa dan satu flag Chromium saat membuka profil:
+
+- `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json` (diisi bila berkas tersedia dan belum ditetapkan pengguna)
+- `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json` (diisi bila berkas tersedia dan belum ditetapkan pengguna)
+- `--disable-gpu-memory-buffer-video-frames` (ditambahkan ke argumen engine tanpa duplikasi)
+
+Pengaturan bawaan ini mencegah kegagalan alokasi buffer `gbm_bo_import`, crash proses GPU berulang (`exit_code=8704`), dan fallback ke `--disable-gpu-compositing` yang menyebabkan tab terhenti pada halaman berat.
+
+Untuk menonaktifkan penguncian ini tanpa mengubah kode:
+
+- Setel `ANTIDETECT_GPU_ENV_LOCK=0` agar variabel lingkungan EGL dan Vulkan tidak diubah.
+- Setel `ANTIDETECT_GPU_GMB_FLAG=0` agar flag `--disable-gpu-memory-buffer-video-frames` tidak ditambahkan.
+
+---
+
 ## Proxy dengan Autentikasi Gost
 
 Chromium bawaan tidak mendukung autentikasi proxy HTTP/SOCKS5 secara langsung lewat flag baris perintah. CloakDesk secara otomatis mengelola proses jembatan lokal `gost` untuk setiap profil yang memiliki username dan password proxy:

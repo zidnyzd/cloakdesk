@@ -38,6 +38,11 @@ GPU_FLAG_NAMES = {
     "disable_gpu_fingerprint": "disable-gpu-fingerprint",
     "disable_spoofing": "disable-spoofing",
 }
+GPU_ENV_LOCKS = (
+    ("__EGL_VENDOR_LIBRARY_FILENAMES", "/usr/share/glvnd/egl_vendor.d/50_mesa.json"),
+    ("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/radeon_icd.json"),
+)
+GPU_GMB_FLAG = "--disable-gpu-memory-buffer-video-frames"
 DISABLE_SPOOFING_VALUES = ("font", "audio", "canvas", "clientrects", "gpu")
 # Hanya dua dari lima nilai yang terukur mengubah apa pun di engine 150.
 # font, audio, dan clientrects diterima engine lalu diabaikan diam-diam.
@@ -815,6 +820,35 @@ def _gpu_args(fp, binary=None):
     return args
 
 
+def _gpu_env_lock():
+    # Mengunci vendor EGL/Vulkan ke Mesa agar proses GPU tidak gagal
+    # gbm_bo_import pada host dual-GPU.
+    env = os.environ.copy()
+    if env.get("ANTIDETECT_GPU_ENV_LOCK") == "0":
+        return env
+    for key, path in GPU_ENV_LOCKS:
+        if not env.get(key) and Path(path).exists():
+            env[key] = path
+    return env
+
+
+def _gpu_flag_args(preferences=None):
+    # Mencegah video frame memakai GPU memory buffer agar proses GPU tidak
+    # berhenti dengan exit_code=8704 dan jatuh ke compositing perangkat lunak.
+    if os.environ.get("ANTIDETECT_GPU_GMB_FLAG", "1") == "0":
+        return []
+    existing = []
+    if isinstance(preferences, dict):
+        try:
+            existing = parse_startup_args(preferences.get("startup_args"))
+        except PreferenceError:
+            existing = []
+    existing_names = {arg.split("=", 1)[0] for arg in existing}
+    if GPU_GMB_FLAG in existing_names:
+        return []
+    return [GPU_GMB_FLAG]
+
+
 def _proxy_spec(profile):
     proxy = validate_proxy(profile.get("proxy_config") or {})
     proxy_type = str(proxy.get("proxy_type") or "direct").lower()
@@ -1015,8 +1049,18 @@ def build_args(profile, port, app_args=None, proxy_arg=None, data_dir=None):
     if proxy_arg:
         args.append(f"--proxy-server={proxy_arg}")
 
-    if app_args:
-        args.extend(str(a) for a in app_args)
+    extra_app_args = [str(a) for a in app_args] if app_args else []
+    existing_flags = {a.split("=", 1)[0] for a in args} | {
+        a.split("=", 1)[0] for a in extra_app_args
+    }
+    for flag in _gpu_flag_args(preferences):
+        flag_name = flag.split("=", 1)[0]
+        if flag_name not in existing_flags:
+            args.append(flag)
+            existing_flags.add(flag_name)
+
+    if extra_app_args:
+        args.extend(extra_app_args)
     if profile.get("site_url"):
         args.append(profile["site_url"])
     return _wrap_engine_args(args, binary)
@@ -1545,7 +1589,7 @@ def open_profile(profile, app_args=None, force_lease=False, force=False):
             raise LaunchError(str(error)) from error
         log_path = PROFILES_DIR / str(profile_id) / "chrome.log"
         log = open(log_path, "ab")
-        env = os.environ.copy()
+        env = _gpu_env_lock()
         if not env.get("DISPLAY"):
             env["DISPLAY"] = ":0"
 

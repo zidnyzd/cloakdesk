@@ -1197,6 +1197,91 @@ def t9_cooldown_disabled_via_env():
     launcher._closed_at.clear()
 
 
+# --- Fase guard GPU multi-GPU ---
+def t10_gpu_env_lock_sets_mesa():
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("__EGL_VENDOR_LIBRARY_FILENAMES", None)
+        os.environ.pop("VK_ICD_FILENAMES", None)
+        os.environ.pop("ANTIDETECT_GPU_ENV_LOCK", None)
+        with mock.patch.object(Path, "exists", return_value=True):
+            env = launcher._gpu_env_lock()
+    check(
+        "t10_gpu_env_lock_sets_egl",
+        env.get("__EGL_VENDOR_LIBRARY_FILENAMES") == "/usr/share/glvnd/egl_vendor.d/50_mesa.json",
+    )
+    check(
+        "t10_gpu_env_lock_sets_vk",
+        env.get("VK_ICD_FILENAMES") == "/usr/share/vulkan/icd.d/radeon_icd.json",
+    )
+
+
+def t10_gpu_env_lock_disabled():
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("__EGL_VENDOR_LIBRARY_FILENAMES", None)
+        os.environ.pop("VK_ICD_FILENAMES", None)
+        os.environ["ANTIDETECT_GPU_ENV_LOCK"] = "0"
+        before = os.environ.copy()
+        with mock.patch.object(Path, "exists", return_value=True):
+            env = launcher._gpu_env_lock()
+    check("t10_gpu_env_lock_disabled_egl", "__EGL_VENDOR_LIBRARY_FILENAMES" not in env)
+    check("t10_gpu_env_lock_disabled_vk", "VK_ICD_FILENAMES" not in env)
+    check("t10_gpu_env_lock_disabled_unchanged", env == before)
+
+
+def t10_gpu_env_lock_keeps_user_value():
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("ANTIDETECT_GPU_ENV_LOCK", None)
+        os.environ["__EGL_VENDOR_LIBRARY_FILENAMES"] = "/custom/egl.json"
+        os.environ["VK_ICD_FILENAMES"] = "/custom/vk.json"
+        with mock.patch.object(Path, "exists", return_value=True):
+            env = launcher._gpu_env_lock()
+    check(
+        "t10_gpu_env_lock_keeps_egl",
+        env.get("__EGL_VENDOR_LIBRARY_FILENAMES") == "/custom/egl.json",
+    )
+    check(
+        "t10_gpu_env_lock_keeps_vk",
+        env.get("VK_ICD_FILENAMES") == "/custom/vk.json",
+    )
+
+
+def t10_gpu_flag_present():
+    _setup_store()
+    profile = {"id": 1001, "name": "Test GPU", "seed": 1000000000}
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("ANTIDETECT_GPU_GMB_FLAG", None)
+        args = launcher.build_args(profile, 9222, app_args=["--extra-arg"])
+    flag = "--disable-gpu-memory-buffer-video-frames"
+    check("t10_gpu_flag_present", flag in args)
+    check(
+        "t10_gpu_flag_before_app_args",
+        flag in args and "--extra-arg" in args and args.index(flag) < args.index("--extra-arg"),
+    )
+
+
+def t10_gpu_flag_disabled():
+    _setup_store()
+    profile = {"id": 1002, "name": "Test GPU Off", "seed": 1000000000}
+    with mock.patch.dict(os.environ, {"ANTIDETECT_GPU_GMB_FLAG": "0"}, clear=False):
+        args = launcher.build_args(profile, 9222)
+    check("t10_gpu_flag_disabled", "--disable-gpu-memory-buffer-video-frames" not in args)
+
+
+def t10_gpu_flag_no_duplicate():
+    _setup_store()
+    flag = "--disable-gpu-memory-buffer-video-frames"
+    profile = {
+        "id": 1003,
+        "name": "Test GPU Dup",
+        "seed": 1000000000,
+        "preference_config": {"startup_args": f"{flag} --mute-audio"},
+    }
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("ANTIDETECT_GPU_GMB_FLAG", None)
+        args = launcher.build_args(profile, 9222)
+    check("t10_gpu_flag_no_duplicate", args.count(flag) == 1)
+
+
 def main():
     tests = [
         t1_ensure_injects_new, t1_alias_works, t1_idempotent_restore, t1_idempotent_restore_4_migration, t1_idempotent_restore_other_not_overwritten, t1_idempotent_restore_other_2_not_overwritten, t1_idempotent_no_change,
@@ -1221,6 +1306,8 @@ def main():
         t8_insert_removes_scheme_port_cross_variants, t8_insert_canonical_from_latest_existing,
         t8_dedupe_merges_cross_variant, t8_dedupe_merges_scheme_port_variant, t8_gmail_at_preserved_after_dedupe,
         t9_cooldown_blocks_immediate_open, t9_cooldown_bypassed_with_force, t9_cooldown_disabled_via_env,
+        t10_gpu_env_lock_sets_mesa, t10_gpu_env_lock_disabled, t10_gpu_env_lock_keeps_user_value,
+        t10_gpu_flag_present, t10_gpu_flag_disabled, t10_gpu_flag_no_duplicate,
     ]
     for t in tests:
         try:
