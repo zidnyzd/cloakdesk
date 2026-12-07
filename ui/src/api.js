@@ -40,6 +40,9 @@ export const api = {
   closeProfile: (profileId) => call('profile-close', { profile_id: profileId }),
   closeProfiles: (ids) => call('profile-close-in-batches', { profile_id: [...ids] }),
   openedList: () => call('profile-opened-list'),
+  tabIssues: () => call('profile-tab-issues'),
+  reloadTab: (profileId, targetId) =>
+    call('profile-tab-reload', { profile_id: profileId, target_id: targetId }),
   updateGroupsInBatches: (ids, groupId) =>
     call('profile-update-groups-in-batches', { profile_id: [...ids], group_id: groupId }),
   batchUpdate: (ids, fields) => call('profile-batch-update', { profile_id: [...ids], ...fields }),

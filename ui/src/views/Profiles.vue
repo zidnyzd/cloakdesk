@@ -72,6 +72,8 @@ const groups = ref([])
 const tags = ref([])
 const opened = ref(new Set())
 const openedSince = ref({})
+const tabIssues = ref(new Map())
+const reloadingTabs = ref({})
 const nowTick = ref(Date.now())
 const cooldowns = ref({})
 const now = ref(Date.now())
@@ -245,6 +247,48 @@ async function loadTags() {
   }
 }
 
+function tabIssue(profile) {
+  return tabIssues.value.get(profile.profile_id) || null
+}
+
+function tabIssueTitle(profile) {
+  const issue = tabIssue(profile)
+  if (!issue) return ''
+  return [issue.kind, issue.title || issue.url].filter(Boolean).join(': ')
+}
+
+async function refreshTabIssues() {
+  try {
+    const list = await api.tabIssues()
+    const next = new Map()
+    for (const item of list || []) {
+      if (item && item.profile_id != null && !next.has(item.profile_id)) {
+        next.set(item.profile_id, item)
+      }
+    }
+    tabIssues.value = next
+  } catch {
+    // kegagalan polling issue tidak boleh menghentikan polling profil
+  }
+}
+
+async function reloadProfileTab(row) {
+  const issue = tabIssue(row)
+  if (!issue || reloadingTabs.value[row.profile_id]) return
+  reloadingTabs.value = { ...reloadingTabs.value, [row.profile_id]: true }
+  try {
+    await api.reloadTab(row.profile_id, issue.target_id)
+    ElMessage.success('Tab dimuat ulang')
+    await refreshTabIssues()
+  } catch (error) {
+    ElMessage.error(`Gagal memuat ulang tab: ${error.message}`)
+  } finally {
+    const next = { ...reloadingTabs.value }
+    delete next[row.profile_id]
+    reloadingTabs.value = next
+  }
+}
+
 async function pollOpened() {
   try {
     const list = await api.openedList()
@@ -257,6 +301,7 @@ async function pollOpened() {
   } catch {
     // indikator API di topbar yang memberi tahu saat server tidak merespons
   }
+  await refreshTabIssues()
 }
 
 async function refreshAll() {
@@ -1282,6 +1327,19 @@ useOnRefresh(() => refreshAll())
               >
                 {{ `Dibuka di ${row.sync_lease.holder_device_name}` }}
               </el-tag>
+              <div v-if="isOpen(row) && tabIssue(row)" class="tab-issue-row">
+                <span class="status-dot warn"></span>
+                <span :title="tabIssueTitle(row)">Tab bermasalah</span>
+                <el-button
+                  link
+                  size="small"
+                  type="primary"
+                  :loading="!!reloadingTabs[row.profile_id]"
+                  @click="reloadProfileTab(row)"
+                >
+                  Muat ulang
+                </el-button>
+              </div>
             </div>
           </template>
         </el-table-column>

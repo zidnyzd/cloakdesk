@@ -1984,6 +1984,141 @@ def opened_profiles():
     return [entry["info"] for entry in _open.values()]
 
 
+def open_instances():
+    """Kembalikan daftar datar instance profil yang masih hidup tanpa mengubah _open."""
+    _prune_all_dead()
+    items = []
+    for profile_id, entry in list(_open.items()):
+        if not isinstance(entry, dict):
+            continue
+        raw_instances = entry.get("instances")
+        if isinstance(raw_instances, list) and raw_instances:
+            infos = [
+                item.get("info") or {}
+                for item in list(raw_instances)
+                if isinstance(item, dict)
+            ]
+        else:
+            infos = [entry.get("info") or {}]
+        for info in infos:
+            items.append({
+                "profile_id": info.get("profile_id", profile_id),
+                "pid": info.get("pid"),
+                "debugging_address": info.get("debugging_address"),
+                "data_dir": info.get("data_dir"),
+                "instance": info.get("instance"),
+            })
+    return items
+
+
+def reload_tab(profile_id, target_id):
+    """Muat ulang satu target page http/https lewat CDP Page.reload."""
+    tid = str(target_id or "").strip()
+    if not tid:
+        raise LaunchError("ID tab wajib diisi")
+
+    matching = [
+        inst for inst in open_instances()
+        if inst.get("profile_id") == profile_id or str(inst.get("profile_id")) == str(profile_id)
+    ]
+    if not matching:
+        raise LaunchError(f"Profil {profile_id} tidak sedang terbuka")
+
+    addresses = [
+        inst.get("debugging_address")
+        for inst in matching
+        if inst.get("debugging_address")
+    ]
+    if not addresses:
+        raise LaunchError(f"Alamat DevTools profil {profile_id} tidak tersedia")
+
+    found_target = None
+    fetched_any = False
+    last_error = None
+    for address in addresses:
+        try:
+            with urllib.request.urlopen(f"http://{address}/json/list", timeout=5.0) as response:
+                targets = json.load(response)
+            fetched_any = True
+        except Exception as err:
+            last_error = err
+            continue
+        if not isinstance(targets, list):
+            continue
+        for target in targets:
+            if isinstance(target, dict) and str(target.get("id") or "") == tid:
+                found_target = target
+                break
+        if found_target is not None:
+            break
+
+    if found_target is None:
+        if not fetched_any and last_error is not None:
+            raise LaunchError(f"Gagal membaca daftar tab profil {profile_id}: {last_error}")
+        raise LaunchError(f"Tab {tid} tidak ditemukan pada profil {profile_id}")
+
+    if found_target.get("type") != "page":
+        raise LaunchError("Hanya target bertipe page yang dapat dimuat ulang")
+
+    url = found_target.get("url") or ""
+    if not isinstance(url, str) or not (url.startswith("http://") or url.startswith("https://")):
+        raise LaunchError("Hanya tab dengan URL http atau https yang dapat dimuat ulang")
+
+    ws_url = found_target.get("webSocketDebuggerUrl")
+    if not ws_url:
+        raise LaunchError("Alamat WebSocket tab tidak tersedia")
+
+    try:
+        import websocket as _ws_client
+    except Exception as err:
+        raise LaunchError(f"Pustaka websocket tidak tersedia: {err}")
+
+    payload = json.dumps({
+        "id": 1,
+        "method": "Page.reload",
+        "params": {"ignoreCache": False},
+    })
+    deadline = time.monotonic() + 5.0
+    ws = None
+    try:
+        # Tekan header Origin agar handshake CDP lokal tidak ditolak 403.
+        ws = _ws_client.create_connection(ws_url, timeout=5.0, suppress_origin=True)
+        ws.send(payload)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LaunchError("Waktu habis saat menunggu respons muat ulang tab")
+            if hasattr(ws, "settimeout"):
+                ws.settimeout(remaining)
+            raw = ws.recv()
+            if not raw:
+                raise LaunchError("Koneksi DevTools tertutup sebelum tab selesai merespons")
+            msg = json.loads(raw)
+            if not isinstance(msg, dict) or msg.get("id") != 1:
+                continue
+            if "error" in msg:
+                err_detail = msg["error"]
+                if isinstance(err_detail, dict):
+                    err_detail = err_detail.get("message") or err_detail
+                raise LaunchError(f"Gagal memuat ulang tab: {err_detail}")
+            break
+    except LaunchError:
+        raise
+    except Exception as err:
+        raise LaunchError(f"Gagal memuat ulang tab: {err}")
+    finally:
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+    from . import tab_watchdog
+
+    tab_watchdog.clear_issue(profile_id, tid)
+    return True
+
+
 def _arrange_number(params, key, default, minimum=None):
     value = params.get(key)
     if value in (None, ""):

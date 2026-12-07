@@ -26,7 +26,7 @@ os.environ["ANTIDETECT_HOME"] = str(DATA_DIR)
 os.environ["ANTIDETECT_ENGINE_DIR"] = str(DATA_DIR / "squashfs-root" / "opt" / "ungoogled-chromium")
 sys.path.insert(0, str(REPO))
 
-from antidetect import cookies, launcher, store
+from antidetect import cookies, launcher, store, tab_watchdog
 
 FAILURES = []
 
@@ -2013,6 +2013,425 @@ def t15_rehydrate_multi_instance():
         launcher.PROFILES_DIR = PROFILES_DIR
 
 
+def t16_watchdog_classify_healthy():
+    probe = {
+        "u": "https://example.com/app",
+        "t": "Aplikasi",
+        "r": "complete",
+        "n": 180,
+        "f": 0,
+        "h": False,
+    }
+    res_fresh = tab_watchdog.classify(probe, None, 10)
+    res_prev = tab_watchdog.classify(probe, {"had_content": True, "max_n": 200}, 300)
+    check(
+        "t16_watchdog_classify_healthy",
+        res_fresh is None and res_prev is None,
+        f"fresh={res_fresh!r} prev={res_prev!r}",
+    )
+
+
+def t16_watchdog_classify_blank_after_content():
+    blank_https = {
+        "u": "https://example.com/app",
+        "t": "",
+        "r": "complete",
+        "n": 0,
+        "f": 0,
+        "h": False,
+    }
+    blank_http = dict(blank_https, u="http://example.com/app", n=19)
+    blank_iframe = dict(blank_https, f=1)
+    blank_chrome = dict(blank_https, u="chrome://newtab/")
+    res_prev_n = tab_watchdog.classify(blank_https, {"n": 25}, 45)
+    res_prev_flag = tab_watchdog.classify(blank_http, {"had_content": True}, 45)
+    res_iframe = tab_watchdog.classify(blank_iframe, {"had_content": True}, 45)
+    res_non_http = tab_watchdog.classify(blank_chrome, {"had_content": True}, 45)
+    ok = (
+        res_prev_n == "kosong"
+        and res_prev_flag == "kosong"
+        and res_iframe is None
+        and res_non_http is None
+    )
+    check(
+        "t16_watchdog_classify_blank_after_content",
+        ok,
+        f"prev_n={res_prev_n!r} prev_flag={res_prev_flag!r} iframe={res_iframe!r} non_http={res_non_http!r}",
+    )
+
+
+def t16_watchdog_classify_blank_from_start():
+    blank = {
+        "u": "https://example.com/empty",
+        "t": "",
+        "r": "complete",
+        "n": 0,
+        "f": 0,
+        "h": False,
+    }
+    res_none = tab_watchdog.classify(blank, None, 30)
+    res_low = tab_watchdog.classify(blank, {"n": 10, "had_content": False, "max_n": 10}, 90)
+    check(
+        "t16_watchdog_classify_blank_from_start",
+        res_none is None and res_low is None,
+        f"none={res_none!r} low={res_low!r}",
+    )
+
+
+def t16_watchdog_classify_slow_loading():
+    loading = {
+        "u": "https://example.com/heavy",
+        "t": "Memuat",
+        "r": "loading",
+        "n": 0,
+        "f": 0,
+        "h": False,
+    }
+    res_boundary = tab_watchdog.classify(loading, None, 120)
+    res_slow = tab_watchdog.classify(loading, None, 121)
+    res_timeout = tab_watchdog.classify(None, None, 10)
+    res_exc = tab_watchdog.classify(TimeoutError("cdp timeout"), None, 10)
+    ok = (
+        res_boundary is None
+        and res_slow == "memuat_lama"
+        and res_timeout == "tidak_menjawab"
+        and res_exc == "tidak_menjawab"
+    )
+    check(
+        "t16_watchdog_classify_slow_loading",
+        ok,
+        f"b={res_boundary!r} slow={res_slow!r} to={res_timeout!r} exc={res_exc!r}",
+    )
+
+
+def t16_watchdog_start_disabled_env():
+    tab_watchdog.stop()
+    before_names = [t.name for t in threading.enumerate() if t.name == "antidetect-tab-watchdog"]
+    try:
+        with mock.patch.dict(os.environ, {"ANTIDETECT_TAB_WATCHDOG": "0"}, clear=False):
+            started = tab_watchdog.start()
+            after_names = [t.name for t in threading.enumerate() if t.name == "antidetect-tab-watchdog"]
+            thread_ref = tab_watchdog._thread
+        ok = started is None and not before_names and not after_names and thread_ref is None
+        check(
+            "t16_watchdog_start_disabled_env",
+            ok,
+            f"started={started!r} after={after_names!r} ref={thread_ref!r}",
+        )
+    finally:
+        tab_watchdog.stop()
+
+
+def t16_reload_tab_rejects_non_http_and_missing():
+    launcher._open.clear()
+    tab_watchdog.reset_state()
+    pid = 1601
+    launcher._open[pid] = {
+        "proc": None,
+        "info": {
+            "profile_id": pid,
+            "pid": os.getpid(),
+            "debugging_address": "127.0.0.1:59991",
+            "data_dir": str(PROFILES_DIR / str(pid) / "data"),
+            "instance": 1,
+        },
+    }
+    targets = [
+        {
+            "type": "page",
+            "id": "t-chrome",
+            "url": "chrome://settings/",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:59991/devtools/page/t-chrome",
+        },
+        {
+            "type": "page",
+            "id": "t-blank",
+            "url": "about:blank",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:59991/devtools/page/t-blank",
+        },
+        {
+            "type": "background_page",
+            "id": "t-bg",
+            "url": "https://example.com/bg",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:59991/devtools/page/t-bg",
+        },
+    ]
+
+    def fake_urlopen(url, timeout=0):
+        return _FakeHttpResponse(json.dumps(targets).encode("utf-8"))
+
+    errors = {}
+    try:
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            for tid in ("t-chrome", "t-blank", "t-bg", "t-missing"):
+                try:
+                    launcher.reload_tab(pid, tid)
+                except launcher.LaunchError as err:
+                    errors[tid] = str(err)
+        ok = (
+            "http" in errors.get("t-chrome", "").lower()
+            and "http" in errors.get("t-blank", "").lower()
+            and "page" in errors.get("t-bg", "").lower()
+            and "tidak ditemukan" in errors.get("t-missing", "").lower()
+        )
+        check("t16_reload_tab_rejects_non_http_and_missing", ok, f"errors={errors!r}")
+    finally:
+        launcher._open.clear()
+        tab_watchdog.reset_state()
+
+
+def t16_reload_tab_success_clears_issue():
+    import websocket  # noqa: F401
+
+    launcher._open.clear()
+    tab_watchdog.reset_state()
+    pid = 1602
+    tid = "t-ok"
+    launcher._open[pid] = {
+        "proc": None,
+        "info": {
+            "profile_id": pid,
+            "pid": os.getpid(),
+            "debugging_address": "127.0.0.1:59992",
+            "data_dir": str(PROFILES_DIR / str(pid) / "data"),
+            "instance": 1,
+        },
+    }
+    tab_watchdog._issues[(pid, tid)] = {
+        "profile_id": pid,
+        "target_id": tid,
+        "url": "https://example.com/",
+        "title": "Contoh",
+        "kind": "kosong",
+        "since": 1700000000,
+        "pid": os.getpid(),
+    }
+    sent = []
+    ws_kwargs = {}
+    targets = [
+        {
+            "type": "page",
+            "id": tid,
+            "url": "https://example.com/",
+            "webSocketDebuggerUrl": f"ws://127.0.0.1:59992/devtools/page/{tid}",
+        }
+    ]
+
+    class FakeReloadWS:
+        def __init__(self):
+            self._replies = [
+                json.dumps({"method": "Page.frameStartedLoading", "params": {}}),
+                json.dumps({"id": 1, "result": {}}),
+            ]
+
+        def send(self, msg):
+            sent.append(json.loads(msg))
+
+        def settimeout(self, t):
+            pass
+
+        def recv(self):
+            return self._replies.pop(0)
+
+        def close(self):
+            pass
+
+    def fake_ws(url, **kwargs):
+        ws_kwargs.update(kwargs)
+        return FakeReloadWS()
+
+    try:
+        with mock.patch(
+            "urllib.request.urlopen",
+            return_value=_FakeHttpResponse(json.dumps(targets).encode("utf-8")),
+        ), mock.patch("websocket.create_connection", side_effect=fake_ws):
+            result = launcher.reload_tab(pid, tid)
+        ok = (
+            result is True
+            and ws_kwargs.get("suppress_origin") is True
+            and ws_kwargs.get("timeout") == 5.0
+            and sent == [{"id": 1, "method": "Page.reload", "params": {"ignoreCache": False}}]
+            and tab_watchdog.issues() == []
+        )
+        check(
+            "t16_reload_tab_success_clears_issue",
+            ok,
+            f"result={result!r} kwargs={ws_kwargs!r} sent={sent!r} issues={tab_watchdog.issues()!r}",
+        )
+    finally:
+        launcher._open.clear()
+        tab_watchdog.reset_state()
+
+
+def t16_watchdog_log_json_and_rotation():
+    import websocket  # noqa: F401
+
+    tmp_profiles = Path(tempfile.mkdtemp(prefix="watchdog-", dir=ROOT))
+    prev_dir = launcher.PROFILES_DIR
+    launcher.PROFILES_DIR = tmp_profiles
+    launcher._open.clear()
+    tab_watchdog.reset_state()
+    pid = 1603
+    tid = "t-log"
+    targets = [
+        {
+            "type": "page",
+            "id": tid,
+            "url": "https://example.com/inbox",
+            "title": "Kotak Masuk",
+            "webSocketDebuggerUrl": f"ws://127.0.0.1:59993/devtools/page/{tid}",
+        }
+    ]
+    probe_sequence = [
+        {"u": "https://example.com/inbox", "t": "Kotak Masuk", "r": "complete", "n": 120, "f": 0, "h": False},
+        {"u": "https://example.com/inbox", "t": "", "r": "complete", "n": 0, "f": 0, "h": False},
+        {"u": "https://example.com/inbox", "t": "", "r": "complete", "n": 0, "f": 0, "h": False},
+        {"u": "https://example.com/inbox", "t": "Kotak Masuk", "r": "complete", "n": 95, "f": 0, "h": False},
+        {"u": "https://example.com/inbox", "t": "", "r": "complete", "n": 0, "f": 0, "h": False},
+    ]
+
+    class FakeProbeWS:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def send(self, msg):
+            pass
+
+        def settimeout(self, t):
+            pass
+
+        def recv(self):
+            return json.dumps({
+                "id": 1,
+                "result": {"result": {"type": "string", "value": json.dumps(self._payload)}},
+            })
+
+        def close(self):
+            pass
+
+    def fake_ws(url, **kwargs):
+        return FakeProbeWS(probe_sequence.pop(0))
+
+    launcher._open[pid] = {
+        "proc": None,
+        "info": {
+            "profile_id": pid,
+            "pid": os.getpid(),
+            "debugging_address": "127.0.0.1:59993",
+            "data_dir": str(tmp_profiles / str(pid) / "data"),
+            "instance": 1,
+        },
+    }
+    try:
+        with mock.patch(
+            "urllib.request.urlopen",
+            side_effect=lambda url, timeout=0: _FakeHttpResponse(json.dumps(targets).encode("utf-8")),
+        ), mock.patch("websocket.create_connection", side_effect=fake_ws):
+            tab_watchdog.scan_once(now=1700000000)
+            tab_watchdog.scan_once(now=1700000030)
+            tab_watchdog.scan_once(now=1700000060)
+            tab_watchdog.scan_once(now=1700000090)
+            tab_watchdog.scan_once(now=1700000120)
+
+        log_path = tmp_profiles / str(pid) / "tab-watchdog.log"
+        lines_before_close = log_path.read_text(encoding="utf-8").splitlines()
+        parsed = [json.loads(line) for line in lines_before_close]
+
+        # Tutup profil: issue harus hilang dari memori tanpa menambah baris log.
+        launcher._open.clear()
+        tab_watchdog.scan_once(now=1700000150)
+        lines_after_close = log_path.read_text(encoding="utf-8").splitlines()
+
+        # Uji rotasi saat ukuran melewati 1 MB.
+        log_path.write_bytes(b"x" * (tab_watchdog.LOG_MAX_BYTES - 10))
+        tab_watchdog._write_log(
+            pid,
+            {"ts": 1700000200, "event": "issue", "profile_id": pid, "target_id": tid, "kind": "kosong"},
+            profiles_dir=tmp_profiles,
+        )
+        backup_path = tmp_profiles / str(pid) / "tab-watchdog.log.1"
+        rotated_lines = log_path.read_text(encoding="utf-8").splitlines()
+        rotated_obj = json.loads(rotated_lines[0]) if len(rotated_lines) == 1 else None
+
+        ok = (
+            len(parsed) == 3
+            and parsed[0]["event"] == "issue"
+            and parsed[0]["kind"] == "kosong"
+            and parsed[0]["profile_id"] == pid
+            and parsed[0]["target_id"] == tid
+            and parsed[1]["event"] == "recovered"
+            and parsed[1]["previous_kind"] == "kosong"
+            and parsed[2]["event"] == "issue"
+            and len(lines_after_close) == 3
+            and tab_watchdog.issues() == []
+            and backup_path.exists()
+            and backup_path.stat().st_size == tab_watchdog.LOG_MAX_BYTES - 10
+            and isinstance(rotated_obj, dict)
+            and rotated_obj.get("ts") == 1700000200
+        )
+        check(
+            "t16_watchdog_log_json_and_rotation",
+            ok,
+            f"count={len(parsed)} after_close={len(lines_after_close)} issues={tab_watchdog.issues()!r} backup={backup_path.exists()}",
+        )
+    finally:
+        launcher._open.clear()
+        tab_watchdog.reset_state()
+        launcher.PROFILES_DIR = prev_dir
+
+
+def t16_open_instances_flat_multi_instance():
+    launcher._open.clear()
+    try:
+        info_single = {
+            "profile_id": 1610,
+            "pid": os.getpid(),
+            "debugging_address": "127.0.0.1:59994",
+            "data_dir": "/tmp/p1610",
+            "instance": 1,
+            "extra_key": "ignored",
+        }
+        info_m1 = {
+            "profile_id": 1611,
+            "pid": os.getpid(),
+            "debugging_address": "127.0.0.1:59995",
+            "data_dir": "/tmp/p1611-1",
+            "instance": 1,
+        }
+        info_m2 = {
+            "profile_id": 1611,
+            "pid": os.getpid(),
+            "debugging_address": "127.0.0.1:59996",
+            "data_dir": "/tmp/p1611-2",
+            "instance": 2,
+        }
+        launcher._open[1610] = {"proc": None, "info": info_single}
+        launcher._open[1611] = {
+            "proc": None,
+            "info": info_m2,
+            "instances": [
+                {"proc": None, "info": info_m1},
+                {"proc": None, "info": info_m2},
+            ],
+        }
+        flat = launcher.open_instances()
+        expected_keys = {"profile_id", "pid", "debugging_address", "data_dir", "instance"}
+        ok = (
+            len(flat) == 3
+            and all(set(item.keys()) == expected_keys for item in flat)
+            and [item["debugging_address"] for item in flat] == [
+                "127.0.0.1:59994",
+                "127.0.0.1:59995",
+                "127.0.0.1:59996",
+            ]
+            and "instances" in launcher._open[1611]
+            and "instances" not in launcher._open[1610]
+        )
+        check("t16_open_instances_flat_multi_instance", ok, f"flat={flat!r}")
+    finally:
+        launcher._open.clear()
+
+
 def main():
     tests = [
         t1_ensure_injects_new, t1_alias_works, t1_idempotent_restore, t1_idempotent_restore_4_migration, t1_idempotent_restore_other_not_overwritten, t1_idempotent_restore_other_2_not_overwritten, t1_idempotent_no_change,
@@ -2051,6 +2470,11 @@ def main():
         t14_journal_stat_error_ignored,
         t15_rehydrate_alive_entry, t15_rehydrate_dead_entry,
         t15_rehydrate_corrupt_state, t15_rehydrate_multi_instance,
+        t16_watchdog_classify_healthy, t16_watchdog_classify_blank_after_content,
+        t16_watchdog_classify_blank_from_start, t16_watchdog_classify_slow_loading,
+        t16_watchdog_start_disabled_env, t16_reload_tab_rejects_non_http_and_missing,
+        t16_reload_tab_success_clears_issue, t16_watchdog_log_json_and_rotation,
+        t16_open_instances_flat_multi_instance,
     ]
     for t in tests:
         try:

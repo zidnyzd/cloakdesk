@@ -254,6 +254,27 @@ Selain itu, tab yang tidak menjawab CDP setelah crash GPU ditutup otomatis saat 
 
 ---
 
+## Pengawas Tab
+
+CloakDesk menjalankan thread daemon pengawas tab (`antidetect/tab_watchdog.py`) saat server dimulai untuk mendeteksi tab Chromium yang bermasalah pada profil yang sedang terbuka. Setiap siklus, pengawas memeriksa seluruh target bertipe `page` melalui CDP `Runtime.evaluate` dengan batas waktu 2 detik (`suppress_origin=True`).
+
+Kondisi yang dideteksi:
+
+- `tidak_menjawab`: probe CDP melewati batas waktu atau memicu exception.
+- `kosong`: halaman `http://` atau `https://` berstatus `complete`, panjang `document.body.innerText` kurang dari 20 karakter, tidak memiliki `iframe`, dan target yang sama sebelumnya pernah memiliki konten minimal 20 karakter. Halaman yang kosong sejak awal tidak ditandai.
+- `memuat_lama`: halaman masih berstatus `loading` dengan usia target lebih dari 120 detik.
+
+Pengawas tab **hanya mendeteksi dan mencatat**. Tidak ada auto-reload maupun auto-close terhadap tab mana pun. Jika sebuah profil terbuka memiliki tab bermasalah, daftar profil di antarmuka menampilkan baris status `Tab bermasalah` beserta tombol `Muat ulang` agar pengguna dapat memuat ulang tab secara manual (atau melalui action API `profile-tab-issues` dan `profile-tab-reload`).
+
+Variabel lingkungan yang didukung:
+
+- `ANTIDETECT_TAB_WATCHDOG`: setel ke `0` untuk menonaktifkan thread pengawas tab saat server dimulai.
+- `ANTIDETECT_TAB_WATCHDOG_INTERVAL`: jeda antar siklus pemeriksaan dalam detik (default `30`, minimum `5`).
+
+Perubahan status (saat tab mulai bermasalah dan saat kembali sehat) dicatat sebagai satu baris JSON per kejadian ke `profiles/<id>/tab-watchdog.log`. Ukuran berkas dibatasi 1 MB; jika melewati batas, berkas dipindahkan ke `tab-watchdog.log.1` lalu log baru dimulai. Saat profil ditutup atau target hilang, issue dihapus dari memori tanpa menulis log.
+
+---
+
 ## Proxy dengan Autentikasi Gost
 
 Chromium bawaan tidak mendukung autentikasi proxy HTTP/SOCKS5 secara langsung lewat flag baris perintah. CloakDesk secara otomatis mengelola proses jembatan lokal `gost` untuk setiap profil yang memiliki username dan password proxy:
@@ -335,7 +356,8 @@ DISPLAY=:0 ./venv/bin/python scripts/isolation_test.py
 │   ├── store.py                     # Lapisan database lokal SQLite & sync outbox
 │   ├── sync_agent.py                # Agen sinkronisasi klien & thread heartbeat lease
 │   ├── sync_crypto.py               # Enkripsi amplop AES-256-GCM & penurunan kunci
-│   └── sync_server.py               # Server sinkronisasi mandiri (:53210)
+│   ├── sync_server.py               # Server sinkronisasi mandiri (:53210)
+│   └── tab_watchdog.py              # Pengawas tab bermasalah read-only via CDP
 ├── docs/                            # Dokumentasi teknis dan rencana arsitektur
 ├── scripts/                         # Skrip utilitas, pemasangan kernel, dan pengujian
 │   ├── build-deb.sh                 # Pembangun paket Debian (.deb)

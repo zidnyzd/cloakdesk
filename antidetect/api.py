@@ -25,6 +25,7 @@ from . import (
     proxytext,
     store,
     sync_agent,
+    tab_watchdog,
     templates,
 )
 from .paths import DATA_DIR
@@ -1113,6 +1114,23 @@ def profile_opened_list(params):
     return launcher.opened_profiles()
 
 
+@action("profile-tab-issues")
+def profile_tab_issues(params):
+    return tab_watchdog.issues()
+
+
+@action("profile-tab-reload")
+def profile_tab_reload(params):
+    pid = _pid(params)
+    target_id = str(params.get("target_id") or "").strip()
+    if not target_id:
+        raise ApiError(1001, "target_id is required")
+    try:
+        return launcher.reload_tab(pid, target_id)
+    except launcher.LaunchError as error:
+        raise ApiError(getattr(error, "code", None) or 1003, str(error))
+
+
 @action("profile-opened-list-arrange-tile")
 def profile_opened_list_arrange_tile(params):
     return launcher.arrange_opened_profiles(params)
@@ -2193,8 +2211,10 @@ def serve(host="127.0.0.1", port=53200):
     sync_agent.start_heartbeat()
     httpd = ThreadingHTTPServer((host, port), Handler)
     print(f"antidetect API listening on http://{host}:{port}/api/v2/")
+    tab_watchdog.start()
     try:
         httpd.serve_forever()
     finally:
+        tab_watchdog.stop()
         sync_agent.stop_heartbeat()
         store.close_wal_anchor()
