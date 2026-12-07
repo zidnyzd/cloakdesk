@@ -1881,6 +1881,138 @@ def t14_journal_stat_error_ignored():
     )
 
 
+# --- Fase pemulihan profil terbuka saat restart daemon ---
+
+
+def _new_rehydrate_dir():
+    tmp_dir = Path(tempfile.mkdtemp(prefix="t15-", dir=WORK))
+    launcher.PROFILES_DIR = tmp_dir
+    launcher._open.clear()
+    launcher._closed_at.clear()
+    return tmp_dir
+
+
+def t15_rehydrate_alive_entry():
+    _setup_store()
+    tmp_dir = _new_rehydrate_dir()
+    try:
+        pid = 1501
+        state_path = tmp_dir / str(pid) / "state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"profile_id": pid, "pid": os.getpid(), "debugging_address": "127.0.0.1:49151"}
+        raw = json.dumps(payload)
+        state_path.write_text(raw, encoding="utf-8")
+        restored = launcher.rehydrate_open_profiles()
+        entry = launcher._open.get(pid)
+        alive = launcher.is_open(pid)
+        ok = (
+            restored == 1
+            and alive is True
+            and isinstance(entry, dict)
+            and entry.get("proc") is None
+            and entry.get("info") == payload
+            and "instances" not in entry
+            and state_path.read_text(encoding="utf-8") == raw
+        )
+        check("t15_rehydrate_alive_entry", ok, f"restored={restored} alive={alive} entry={entry}")
+    finally:
+        launcher._open.clear()
+        launcher._closed_at.clear()
+        launcher.PROFILES_DIR = PROFILES_DIR
+
+
+def t15_rehydrate_dead_entry():
+    _setup_store()
+    tmp_dir = _new_rehydrate_dir()
+    try:
+        pid = 1502
+        state_path = tmp_dir / str(pid) / "state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps({"profile_id": pid, "pid": 99999999}), encoding="utf-8")
+        restored = launcher.rehydrate_open_profiles()
+        alive = launcher.is_open(pid)
+        closed_at = launcher._last_closed_at(pid)
+        ok = (
+            restored == 0
+            and alive is False
+            and pid not in launcher._open
+            and not state_path.exists()
+            and closed_at == 0
+            and not launcher._cooldown_path(pid).exists()
+        )
+        check(
+            "t15_rehydrate_dead_entry",
+            ok,
+            f"restored={restored} alive={alive} exists={state_path.exists()} closed_at={closed_at}",
+        )
+    finally:
+        launcher._open.clear()
+        launcher._closed_at.clear()
+        launcher.PROFILES_DIR = PROFILES_DIR
+
+
+def t15_rehydrate_corrupt_state():
+    _setup_store()
+    tmp_dir = _new_rehydrate_dir()
+    try:
+        pid = 1503
+        state_path = tmp_dir / str(pid) / "state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text("{rusak-bukan-json", encoding="utf-8")
+        raised = None
+        restored = -1
+        try:
+            restored = launcher.rehydrate_open_profiles()
+        except Exception as err:
+            raised = err
+        ok = raised is None and restored == 0 and not launcher._open and launcher.is_open(pid) is False
+        check("t15_rehydrate_corrupt_state", ok, f"raised={raised!r} restored={restored}")
+    finally:
+        launcher._open.clear()
+        launcher._closed_at.clear()
+        launcher.PROFILES_DIR = PROFILES_DIR
+
+
+def t15_rehydrate_multi_instance():
+    _setup_store()
+    tmp_dir = _new_rehydrate_dir()
+    try:
+        pid = 1504
+        dead_inst = {"profile_id": pid, "pid": 99999999, "instance": 1}
+        alive_inst = {"profile_id": pid, "pid": os.getpid(), "instance": 2}
+        payload = dict(dead_inst)
+        payload["instances"] = [dead_inst, alive_inst]
+        raw = json.dumps(payload)
+        state_path = tmp_dir / str(pid) / "state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(raw, encoding="utf-8")
+        restored = launcher.rehydrate_open_profiles()
+        unchanged = state_path.read_text(encoding="utf-8") == raw
+        entry = launcher._open.get(pid)
+        instances = entry.get("instances") if isinstance(entry, dict) else None
+        alive = launcher.is_open(pid)
+        ok = (
+            restored == 1
+            and unchanged
+            and isinstance(entry, dict)
+            and entry.get("proc") is None
+            and entry.get("info") == alive_inst
+            and isinstance(instances, list)
+            and len(instances) == 1
+            and instances[0] == {"proc": None, "info": alive_inst}
+            and alive is True
+        )
+        check(
+            "t15_rehydrate_multi_instance",
+            ok,
+            f"restored={restored} unchanged={unchanged} entry={entry} alive={alive}",
+        )
+    finally:
+        launcher._open.clear()
+        launcher._closed_at.clear()
+        launcher.PROFILES_DIR = PROFILES_DIR
+
+
 def main():
     tests = [
         t1_ensure_injects_new, t1_alias_works, t1_idempotent_restore, t1_idempotent_restore_4_migration, t1_idempotent_restore_other_not_overwritten, t1_idempotent_restore_other_2_not_overwritten, t1_idempotent_no_change,
@@ -1917,6 +2049,8 @@ def main():
         t14_journal_zero_size_ignored, t14_journal_stale_ignored,
         t14_journal_fresh_blocks, t14_journal_fresh_then_gone,
         t14_journal_stat_error_ignored,
+        t15_rehydrate_alive_entry, t15_rehydrate_dead_entry,
+        t15_rehydrate_corrupt_state, t15_rehydrate_multi_instance,
     ]
     for t in tests:
         try:

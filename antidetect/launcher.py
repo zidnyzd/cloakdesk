@@ -2132,3 +2132,73 @@ def forget(profile_id):
             _stop_gost(info)
     _clear_state(profile_id)
     _release_profile_lease(profile_id, info)
+
+
+def _state_profile_id(path):
+    raw_id = path.parent.name
+    try:
+        parsed = int(raw_id)
+    except ValueError:
+        return raw_id
+    return parsed if str(parsed) == raw_id else raw_id
+
+
+def _entry_is_alive(item):
+    if not isinstance(item, dict):
+        return False
+    raw_pid = item.get("pid")
+    if raw_pid is None or isinstance(raw_pid, bool):
+        return False
+    pid = int(raw_pid)
+    if pid <= 0:
+        return False
+    return not _process_gone(None, pid)
+
+
+def rehydrate_open_profiles():
+    """Pulihkan _open dari state.json milik profil yang prosesnya masih hidup."""
+    # Batasi pemindaian agar startup daemon tetap cepat saat direktori profil besar.
+    try:
+        if not PROFILES_DIR.is_dir():
+            return 0
+        state_files = sorted(
+            PROFILES_DIR.glob("*/state.json"),
+            key=lambda item: item.parent.name,
+        )[:2000]
+    except OSError:
+        return 0
+
+    restored = 0
+    for path in state_files:
+        try:
+            profile_id = _state_profile_id(path)
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                continue
+            raw_instances = payload.get("instances")
+            if isinstance(raw_instances, list):
+                alive = [
+                    {"proc": None, "info": item}
+                    for item in raw_instances
+                    if _entry_is_alive(item)
+                ]
+                if alive:
+                    _open[profile_id] = {
+                        "proc": None,
+                        "info": alive[0]["info"],
+                        "instances": alive,
+                    }
+                    restored += 1
+                else:
+                    # Jangan catat cooldown agar restart daemon tidak memblokir pembukaan profil.
+                    _clear_state(profile_id)
+            elif _entry_is_alive(payload):
+                _open[profile_id] = {"proc": None, "info": payload}
+                restored += 1
+            else:
+                # Jangan catat cooldown agar restart daemon tidak memblokir pembukaan profil.
+                _clear_state(profile_id)
+        except (OSError, ValueError, TypeError):
+            # Satu berkas state rusak tidak boleh menggagalkan pemulihan profil lain.
+            continue
+    return restored

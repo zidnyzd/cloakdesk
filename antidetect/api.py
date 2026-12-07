@@ -2184,6 +2184,12 @@ class Handler(BaseHTTPRequestHandler):
 def serve(host="127.0.0.1", port=53200):
     store.init()
     store.open_wal_anchor()
+    try:
+        # Kegagalan pemulihan state tidak boleh menghalangi daemon start.
+        restored = launcher.rehydrate_open_profiles()
+        print(f"antidetect: {restored} profil terbuka dipulihkan")
+    except Exception as err:
+        print(f"antidetect: gagal memulihkan profil terbuka: {err}")
     sync_agent.start_heartbeat()
     httpd = ThreadingHTTPServer((host, port), Handler)
     print(f"antidetect API listening on http://{host}:{port}/api/v2/")
