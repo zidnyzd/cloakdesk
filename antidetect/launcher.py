@@ -105,6 +105,102 @@ def reset_cooldown(profile_id=None):
         _closed_at.pop(profile_id, None)
 
 
+def _cooldown_path(profile_id):
+    return PROFILES_DIR / str(profile_id) / "cooldown.json"
+
+
+def _record_closed(profile_id):
+    now = time.time()
+    _closed_at[profile_id] = now
+    # Tulis atomik agar cooldown tetap bertahan setelah daemon direstart.
+    path = _cooldown_path(profile_id)
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_text(json.dumps({"closed_at": now}), encoding="utf-8")
+        os.replace(tmp_path, path)
+    except OSError:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+
+
+def _last_closed_at(profile_id):
+    mem = _closed_at.get(profile_id, 0.0)
+    try:
+        mem_val = float(mem) if not isinstance(mem, bool) else 0.0
+    except (TypeError, ValueError):
+        mem_val = 0.0
+    if mem_val != mem_val or mem_val == float("inf") or mem_val < 0.0:
+        mem_val = 0.0
+    disk_val = 0.0
+    try:
+        payload = json.loads(_cooldown_path(profile_id).read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            raw = payload.get("closed_at")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                val = float(raw)
+                if val > 0.0 and val != float("inf"):
+                    disk_val = val
+    except (OSError, ValueError, TypeError):
+        disk_val = 0.0
+    return max(mem_val, disk_val)
+
+
+def _journal_wait_seconds():
+    try:
+        val = float(os.environ.get("ANTIDETECT_JOURNAL_WAIT", "5.0"))
+    except (TypeError, ValueError):
+        return 5.0
+    if val != val or val == float("inf"):
+        return 5.0
+    return max(0.0, val)
+
+
+def _wait_cookie_journal(profile_id, data_dir, timeout=None, force=False):
+    """Tahan pembukaan profil selama rollback journal SQLite cookie masih ada."""
+    if force or os.environ.get("ANTIDETECT_SKIP_JOURNAL_GATE") == "1":
+        return
+    if not data_dir:
+        return
+    base = Path(data_dir)
+    candidates = (
+        base / "Default" / "Cookies-journal",
+        base / "Default" / "Network" / "Cookies-journal",
+    )
+    if not any(cand.exists() for cand in candidates):
+        return
+    if timeout is None:
+        wait_limit = _journal_wait_seconds()
+    else:
+        try:
+            val = float(timeout)
+        except (TypeError, ValueError):
+            val = _journal_wait_seconds()
+        wait_limit = (
+            _journal_wait_seconds()
+            if (val != val or val == float("inf"))
+            else max(0.0, val)
+        )
+    # Pakai monotonic agar perubahan jam sistem tidak memotong waktu tunggu polling.
+    deadline = time.monotonic() + wait_limit
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.2, remaining))
+        if not any(cand.exists() for cand in candidates):
+            return
+    if any(cand.exists() for cand in candidates):
+        rem = max(1, int(wait_limit) if wait_limit.is_integer() else int(wait_limit) + 1)
+        raise LaunchError(
+            f"Flush cookie profil {profile_id} belum selesai setelah menunggu {wait_limit:.1f} detik. "
+            f"Harap tunggu {rem} detik lagi sebelum membuka ulang.",
+            code=1010,
+        )
+
+
 def flag_supported(name, binary=None):
     """Check the engine binary for a switch name (mmap scan, cached).
 
@@ -1276,16 +1372,20 @@ def _prune_entry(profile_id, entry):
             info = entry.get("info") or {}
             _open.pop(profile_id, None)
             _clear_state(profile_id)
+            # Crash atau penutupan dari luar tetap harus memicu cooldown.
+            _record_closed(profile_id)
             _release_profile_lease(profile_id, info)
             return False
     else:
         proc = entry.get("proc")
         info = entry.get("info") or {}
-        pid = int(info.get("pid") or 0)
+        pid = int(info.get("pid") or entry.get("pid") or 0)
         if _process_gone(proc, pid):
             _stop_gost(info)
             _open.pop(profile_id, None)
             _clear_state(profile_id)
+            # Crash atau penutupan dari luar tetap harus memicu cooldown.
+            _record_closed(profile_id)
             _release_profile_lease(profile_id, info)
             return False
         return True
@@ -1623,14 +1723,22 @@ def open_profile(profile, app_args=None, force_lease=False, force=False):
 
     cd_limit = cooldown_seconds()
     if cd_limit > 0 and not force and not profile.get("force") and not profile.get("skip_cooldown"):
-        last_closed = _closed_at.get(profile_id, 0.0)
+        last_closed = _last_closed_at(profile_id)
         elapsed = time.time() - last_closed
-        if elapsed < cd_limit:
+        if last_closed > 0 and elapsed < cd_limit:
             rem = int(cd_limit - elapsed) + 1
             raise LaunchError(
                 f"Profil baru saja ditutup. Harap tunggu {rem} detik lagi demi stabilitas sesi akun.",
                 code=1010,
             )
+
+    multi_instance = _multi_instance_enabled(profile)
+    instance_index = _free_instance_index(profile_id) if multi_instance else 1
+    data_dir = _instance_data_dir(profile_id, instance_index) if multi_instance else None
+    journal_dir = data_dir if data_dir is not None else PROFILES_DIR / str(profile_id) / "data"
+    # Tahan pembukaan sebelum akuisisi lease dan peluncuran agar flush cookie tidak terpotong.
+    if not force and not profile.get("force"):
+        _wait_cookie_journal(profile_id, journal_dir)
 
     profile_uuid = profile.get("uuid")
     if not profile_uuid and profile_id is not None:
@@ -1719,8 +1827,6 @@ def open_profile(profile, app_args=None, force_lease=False, force=False):
     gost_proc = None
     gost_port = None
     proxy_arg = None
-    instance_index = _free_instance_index(profile_id) if _multi_instance_enabled(profile) else 1
-    data_dir = _instance_data_dir(profile_id, instance_index) if _multi_instance_enabled(profile) else None
     try:
         if spec:
             if spec["user"] or spec["password"]:
@@ -1820,7 +1926,7 @@ def close_profile(profile_id):
             _sync_cookies_after_close(profile_id, info)
         _release_profile_lease(profile_id, info)
         if closed > 0:
-            _closed_at[profile_id] = time.time()
+            _record_closed(profile_id)
         return closed > 0
     proc = entry["proc"] if entry else None
     pid = int(info.get("pid") or 0)
@@ -1834,7 +1940,7 @@ def close_profile(profile_id):
     if clean_exit:
         _sync_cookies_after_close(profile_id, info)
     _release_profile_lease(profile_id, info)
-    _closed_at[profile_id] = time.time()
+    _record_closed(profile_id)
     return True
 
 
@@ -1978,6 +2084,7 @@ def is_open(profile_id):
     entry = _open.get(profile_id)
     if not entry:
         return False
+    # Delegasi ke _prune_entry agar proses mati dicatat cooldown dan dihapus dari _open.
     return _prune_entry(profile_id, entry)
 
 

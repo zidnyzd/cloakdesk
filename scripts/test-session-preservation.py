@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest import mock
@@ -1562,6 +1563,173 @@ def t12_vram_gate_unknown_total():
     check("t12_vram_gate_unknown_total_active", direct == [flag] and flag in args)
 
 
+# --- Fase cooldown persisten dan gerbang journal cookie ---
+def t13_cooldown_file_written():
+    _setup_store()
+    launcher._closed_at.clear()
+    pid = 1301
+    before = time.time()
+    launcher._record_closed(pid)
+    after = time.time()
+    cpath = launcher._cooldown_path(pid)
+    payload = json.loads(cpath.read_text(encoding="utf-8")) if cpath.exists() else {}
+    recorded = payload.get("closed_at")
+    leftover_tmp = list(cpath.parent.glob("*.tmp")) if cpath.parent.exists() else []
+    ok = (
+        cpath.exists()
+        and isinstance(recorded, (int, float))
+        and not isinstance(recorded, bool)
+        and before <= recorded <= after
+        and not leftover_tmp
+    )
+    check("t13_cooldown_file_written", ok, f"payload={payload} tmp={leftover_tmp}")
+    launcher._closed_at.clear()
+
+
+def t13_cooldown_persists_after_memory_reset():
+    _setup_store()
+    launcher._closed_at.clear()
+    pid = 1302
+    launcher._record_closed(pid)
+    recorded = launcher._closed_at[pid]
+    launcher._closed_at.clear()
+    loaded = launcher._last_closed_at(pid)
+    corrupt_pid = 13020
+    corrupt_path = launcher._cooldown_path(corrupt_pid)
+    corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_path.write_text("{rusak", encoding="utf-8")
+    corrupt_val = launcher._last_closed_at(corrupt_pid)
+    missing_val = launcher._last_closed_at(13021)
+    ok = (
+        loaded > 0
+        and abs(loaded - recorded) < 1e-3
+        and corrupt_val == 0.0
+        and missing_val == 0.0
+    )
+    check(
+        "t13_cooldown_persists_after_memory_reset",
+        ok,
+        f"recorded={recorded} loaded={loaded} corrupt={corrupt_val} missing={missing_val}",
+    )
+    launcher._closed_at.clear()
+
+
+def t13_cooldown_blocks_open_after_restart():
+    _setup_store()
+    launcher._closed_at.clear()
+    pid = 1303
+    cpath = launcher._cooldown_path(pid)
+    cpath.parent.mkdir(parents=True, exist_ok=True)
+    cpath.write_text(json.dumps({"closed_at": time.time()}), encoding="utf-8")
+    profile = {"id": pid, "name": "Test Cooldown Restart", "seed": 1000000000}
+    blocked = False
+    with mock.patch.dict(os.environ, {"ANTIDETECT_COOLDOWN_SECONDS": "30"}, clear=False):
+        os.environ.pop("ANTIDETECT_NO_COOLDOWN", None)
+        with mock.patch("subprocess.Popen") as mock_popen:
+            try:
+                launcher.open_profile(profile)
+            except launcher.LaunchError as err:
+                blocked = getattr(err, "code", None) == 1010
+            not_launched = mock_popen.call_count == 0
+    check("t13_cooldown_blocks_open_after_restart", blocked and not_launched)
+    launcher._closed_at.clear()
+
+
+def t13_journal_gate_waits_until_gone():
+    _setup_store()
+    pid = 1304
+    ddir = PROFILES_DIR / str(pid) / "data"
+    jpath = ddir / "Default" / "Network" / "Cookies-journal"
+    jpath.parent.mkdir(parents=True, exist_ok=True)
+    jpath.write_text("x", encoding="utf-8")
+
+    def remover():
+        time.sleep(0.3)
+        try:
+            jpath.unlink()
+        except OSError:
+            pass
+
+    worker = threading.Thread(target=remover)
+    raised = None
+    t0 = time.monotonic()
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("ANTIDETECT_SKIP_JOURNAL_GATE", None)
+        worker.start()
+        try:
+            launcher._wait_cookie_journal(pid, ddir, timeout=2.0)
+        except Exception as err:
+            raised = err
+        finally:
+            worker.join(timeout=2.0)
+    elapsed = time.monotonic() - t0
+    ok = raised is None and not jpath.exists() and elapsed >= 0.25
+    check("t13_journal_gate_waits_until_gone", ok, f"raised={raised!r} elapsed={elapsed:.3f}")
+
+
+def t13_journal_gate_raises_when_stuck():
+    _setup_store()
+    pid = 1305
+    ddir = PROFILES_DIR / str(pid) / "data"
+    jpath = ddir / "Default" / "Cookies-journal"
+    jpath.parent.mkdir(parents=True, exist_ok=True)
+    jpath.write_text("x", encoding="utf-8")
+    err_code = None
+    err_msg = ""
+    bypass_force = False
+    bypass_env = False
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("ANTIDETECT_SKIP_JOURNAL_GATE", None)
+        try:
+            launcher._wait_cookie_journal(pid, ddir, timeout=0.3)
+        except launcher.LaunchError as err:
+            err_code = getattr(err, "code", None)
+            err_msg = str(err).lower()
+        try:
+            launcher._wait_cookie_journal(pid, ddir, timeout=0.3, force=True)
+            bypass_force = True
+        except Exception:
+            bypass_force = False
+        os.environ["ANTIDETECT_SKIP_JOURNAL_GATE"] = "1"
+        try:
+            launcher._wait_cookie_journal(pid, ddir, timeout=0.3)
+            bypass_env = True
+        except Exception:
+            bypass_env = False
+    ok = (
+        err_code == 1010
+        and "flush cookie" in err_msg
+        and "belum selesai" in err_msg
+        and "detik" in err_msg
+        and bypass_force
+        and bypass_env
+    )
+    check("t13_journal_gate_raises_when_stuck", ok, f"code={err_code} msg={err_msg!r}")
+
+
+def t13_is_open_detects_dead_engine():
+    _setup_store()
+    launcher._closed_at.clear()
+    launcher._open.clear()
+    pid = 1306
+    dead_pid = 99999999
+    launcher._open[pid] = {"proc": None, "info": {"profile_id": pid, "pid": dead_pid}}
+    before = time.time()
+    alive = launcher.is_open(pid)
+    after = time.time()
+    cpath = launcher._cooldown_path(pid)
+    recorded = launcher._last_closed_at(pid)
+    ok = (
+        alive is False
+        and pid not in launcher._open
+        and cpath.exists()
+        and before <= recorded <= after
+    )
+    check("t13_is_open_detects_dead_engine", ok, f"alive={alive} recorded={recorded}")
+    launcher._closed_at.clear()
+    launcher._open.clear()
+
+
 def main():
     tests = [
         t1_ensure_injects_new, t1_alias_works, t1_idempotent_restore, t1_idempotent_restore_4_migration, t1_idempotent_restore_other_not_overwritten, t1_idempotent_restore_other_2_not_overwritten, t1_idempotent_no_change,
@@ -1592,6 +1760,9 @@ def main():
         t11_reap_disabled_env, t11_reap_survives_network_error,
         t12_vram_args_default, t12_vram_args_disabled, t12_vram_args_no_duplicate,
         t12_vram_gate_small_total, t12_vram_gate_large_total, t12_vram_gate_unknown_total,
+        t13_cooldown_file_written, t13_cooldown_persists_after_memory_reset,
+        t13_cooldown_blocks_open_after_restart, t13_journal_gate_waits_until_gone,
+        t13_journal_gate_raises_when_stuck, t13_is_open_detects_dead_engine,
     ]
     for t in tests:
         try:
