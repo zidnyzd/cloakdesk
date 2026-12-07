@@ -1282,6 +1282,178 @@ def t10_gpu_flag_no_duplicate():
     check("t10_gpu_flag_no_duplicate", args.count(flag) == 1)
 
 
+class _FakeHttpResponse:
+    def __init__(self, body):
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        pass
+
+
+def t11_reap_skips_single_tab():
+    import websocket
+
+    close_urls = []
+    ws_called = []
+    targets = [
+        {"type": "page", "id": "p1", "webSocketDebuggerUrl": "ws://127.0.0.1:1/page/p1"},
+        {"type": "service_worker", "id": "sw1", "webSocketDebuggerUrl": "ws://127.0.0.1:1/sw/sw1"},
+    ]
+
+    def fake_urlopen(url, timeout=0):
+        if url.endswith("/json/list"):
+            return _FakeHttpResponse(json.dumps(targets).encode("utf-8"))
+        if "/json/close/" in url:
+            close_urls.append(url)
+            return _FakeHttpResponse(b"")
+        raise AssertionError(f"unexpected url: {url}")
+
+    def fake_ws(*args, **kwargs):
+        ws_called.append(args)
+        raise AssertionError("ws tidak boleh dipanggil untuk satu tab")
+
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("ANTIDETECT_REAP_DEAD_TABS", None)
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+             mock.patch.object(websocket, "create_connection", side_effect=fake_ws):
+            closed = launcher._reap_dead_tabs("127.0.0.1:1")
+
+    check("t11_reap_skips_single_tab_zero", closed == 0)
+    check("t11_reap_skips_single_tab_no_close", close_urls == [] and ws_called == [])
+
+
+def t11_reap_closes_dead_tab():
+    import websocket
+
+    closed_urls = []
+    sent_msgs = []
+    ws_kwargs = []
+    targets = [
+        {"type": "page", "id": "p-alive", "webSocketDebuggerUrl": "ws://127.0.0.1:1/page/p-alive"},
+        {"type": "page", "id": "p-dead", "webSocketDebuggerUrl": "ws://127.0.0.1:1/page/p-dead"},
+    ]
+
+    class FakeAliveWS:
+        def send(self, msg):
+            sent_msgs.append(msg)
+
+        def settimeout(self, t):
+            pass
+
+        def recv(self):
+            return json.dumps({"id": 1, "result": {"result": {"type": "number", "value": 1}}})
+
+        def close(self):
+            pass
+
+    def fake_urlopen(url, timeout=0):
+        if url.endswith("/json/list"):
+            return _FakeHttpResponse(json.dumps(targets).encode("utf-8"))
+        if "/json/close/" in url:
+            closed_urls.append(url)
+            return _FakeHttpResponse(b"Target is closing")
+        raise AssertionError(f"unexpected url: {url}")
+
+    def fake_ws(url, **kwargs):
+        ws_kwargs.append(kwargs)
+        if url.endswith("/p-dead"):
+            raise TimeoutError("cdp timeout")
+        return FakeAliveWS()
+
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("ANTIDETECT_REAP_DEAD_TABS", None)
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+             mock.patch("websocket.create_connection", side_effect=fake_ws):
+            closed = launcher._reap_dead_tabs("127.0.0.1:1")
+
+    expected_probe = json.dumps({
+        "id": 1,
+        "method": "Runtime.evaluate",
+        "params": {"expression": "1", "returnByValue": True},
+    })
+    check("t11_reap_closes_dead_tab_count", closed == 1)
+    check("t11_reap_closes_dead_tab_only_dead", closed_urls == ["http://127.0.0.1:1/json/close/p-dead"])
+    check("t11_reap_closes_dead_tab_suppress_origin", all(k.get("suppress_origin") is True for k in ws_kwargs))
+    check("t11_reap_closes_dead_tab_payload", sent_msgs == [expected_probe])
+
+
+def t11_reap_keeps_alive_tabs():
+    import websocket
+
+    closed_urls = []
+    probed = []
+    targets = [
+        {"type": "page", "id": "p1", "webSocketDebuggerUrl": "ws://127.0.0.1:1/page/p1"},
+        {"type": "page", "id": "p2", "webSocketDebuggerUrl": "ws://127.0.0.1:1/page/p2"},
+    ]
+
+    class FakeAliveWS:
+        def send(self, msg):
+            pass
+
+        def settimeout(self, t):
+            pass
+
+        def recv(self):
+            return '{"id": 1, "result": {}}'
+
+        def close(self):
+            pass
+
+    def fake_urlopen(url, timeout=0):
+        if url.endswith("/json/list"):
+            return _FakeHttpResponse(json.dumps(targets).encode("utf-8"))
+        if "/json/close/" in url:
+            closed_urls.append(url)
+            return _FakeHttpResponse(b"")
+        raise AssertionError(f"unexpected url: {url}")
+
+    def fake_ws(url, **kwargs):
+        probed.append(url)
+        return FakeAliveWS()
+
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("ANTIDETECT_REAP_DEAD_TABS", None)
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+             mock.patch("websocket.create_connection", side_effect=fake_ws):
+            closed = launcher._reap_dead_tabs("127.0.0.1:1")
+
+    check("t11_reap_keeps_alive_tabs_zero", closed == 0)
+    check("t11_reap_keeps_alive_tabs_all_probed", len(probed) == 2 and closed_urls == [])
+
+
+def t11_reap_disabled_env():
+    called = []
+
+    def fake_urlopen(url, timeout=0):
+        called.append(url)
+        raise AssertionError("urlopen tidak boleh dipanggil saat env=0")
+
+    with mock.patch.dict(os.environ, {"ANTIDETECT_REAP_DEAD_TABS": "0"}, clear=False):
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            closed = launcher._reap_dead_tabs("127.0.0.1:1")
+
+    check("t11_reap_disabled_env_zero", closed == 0 and called == [])
+
+
+def t11_reap_survives_network_error():
+    def fake_urlopen(url, timeout=0):
+        raise OSError("connection refused")
+
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("ANTIDETECT_REAP_DEAD_TABS", None)
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            closed = launcher._reap_dead_tabs("127.0.0.1:1")
+
+    check("t11_reap_survives_network_error_zero", closed == 0)
+
+
 def main():
     tests = [
         t1_ensure_injects_new, t1_alias_works, t1_idempotent_restore, t1_idempotent_restore_4_migration, t1_idempotent_restore_other_not_overwritten, t1_idempotent_restore_other_2_not_overwritten, t1_idempotent_no_change,
@@ -1308,6 +1480,8 @@ def main():
         t9_cooldown_blocks_immediate_open, t9_cooldown_bypassed_with_force, t9_cooldown_disabled_via_env,
         t10_gpu_env_lock_sets_mesa, t10_gpu_env_lock_disabled, t10_gpu_env_lock_keeps_user_value,
         t10_gpu_flag_present, t10_gpu_flag_disabled, t10_gpu_flag_no_duplicate,
+        t11_reap_skips_single_tab, t11_reap_closes_dead_tab, t11_reap_keeps_alive_tabs,
+        t11_reap_disabled_env, t11_reap_survives_network_error,
     ]
     for t in tests:
         try:

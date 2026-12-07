@@ -1288,6 +1288,115 @@ def _wait_for_devtools(port, deadline):
     return False
 
 
+def _reap_dead_tabs(debugging_address, per_tab_timeout=2.0, budget=8.0):
+    """Tutup tab page yang tidak menjawab CDP agar sisa crash GPU tidak macet."""
+    closed = 0
+    try:
+        if os.environ.get("ANTIDETECT_REAP_DEAD_TABS") == "0":
+            return 0
+        if not debugging_address:
+            return 0
+
+        budget_sec = float(budget)
+        tab_timeout = float(per_tab_timeout)
+        if budget_sec <= 0 or tab_timeout <= 0:
+            return 0
+
+        deadline = time.monotonic() + budget_sec
+        base = f"http://{debugging_address}"
+
+        try:
+            with urllib.request.urlopen(
+                base + "/json/list", timeout=min(2.0, budget_sec)
+            ) as response:
+                targets = json.load(response)
+        except Exception:
+            return 0
+
+        if not isinstance(targets, list):
+            return 0
+
+        pages = [
+            t for t in targets
+            if isinstance(t, dict) and t.get("type") == "page"
+        ]
+        # Jangan pernah menutup tab terakhir karena Chromium akan menutup jendela.
+        if len(pages) <= 1:
+            return 0
+
+        # Impor sebelum loop agar ketiadaan paket websocket tidak dianggap tab mati.
+        try:
+            import websocket as _ws_client
+        except Exception:
+            return 0
+
+        probe_payload = json.dumps({
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": {"expression": "1", "returnByValue": True},
+        })
+
+        for target in pages:
+            if len(pages) - closed <= 1:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+
+            target_id = target.get("id")
+            ws_url = target.get("webSocketDebuggerUrl")
+            if not target_id or not ws_url:
+                continue
+
+            step_timeout = min(tab_timeout, remaining)
+            alive = False
+            cut_by_budget = False
+            ws = None
+            try:
+                # Tekan header Origin agar handshake CDP lokal tidak ditolak 403.
+                ws = _ws_client.create_connection(
+                    ws_url, timeout=step_timeout, suppress_origin=True
+                )
+                ws.send(probe_payload)
+                recv_remaining = deadline - time.monotonic()
+                if recv_remaining <= 0:
+                    cut_by_budget = True
+                else:
+                    if hasattr(ws, "settimeout"):
+                        ws.settimeout(min(tab_timeout, recv_remaining))
+                    reply = ws.recv()
+                    alive = bool(reply)
+            except Exception:
+                # Jangan anggap tab mati jika pemeriksaan terpotong oleh sisa budget.
+                if step_timeout < tab_timeout and time.monotonic() >= deadline:
+                    cut_by_budget = True
+                alive = False
+            finally:
+                if ws is not None:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+
+            if cut_by_budget:
+                break
+
+            if not alive:
+                close_timeout = min(2.0, max(0.2, deadline - time.monotonic()))
+                try:
+                    with urllib.request.urlopen(
+                        f"{base}/json/close/{quote(str(target_id), safe='')}",
+                        timeout=close_timeout,
+                    ) as resp:
+                        resp.read()
+                    closed += 1
+                except Exception:
+                    pass
+    except Exception:
+        return closed
+    return closed
+
+
 def _graceful_close(debugging_address, proc=None, pid=0, timeout=10.0, data_dir=None):
     """Close every page target so Chromium flushes cookies before exiting."""
     # Kandidat path journal yang bisa ada
@@ -1610,11 +1719,18 @@ def open_profile(profile, app_args=None, force_lease=False, force=False):
             )
         raise
 
+    debugging_address = f"127.0.0.1:{port}"
+    # Tutup tab zombie sisa crash GPU sebelum profil diserahkan ke pemanggil.
+    try:
+        _reap_dead_tabs(debugging_address)
+    except Exception:
+        pass
+
     info = {
         "profile_id": profile_id,
         "uuid": profile_uuid,
         "pid": proc.pid,
-        "debugging_address": f"127.0.0.1:{port}",
+        "debugging_address": debugging_address,
         "webdriver": str(CHROMEDRIVER),
         "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "proxy": proxy_arg,

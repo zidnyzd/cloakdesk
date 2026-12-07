@@ -244,6 +244,8 @@ Untuk menonaktifkan penguncian ini tanpa mengubah kode:
 - Setel `ANTIDETECT_GPU_ENV_LOCK=0` agar variabel lingkungan EGL dan Vulkan tidak diubah.
 - Setel `ANTIDETECT_GPU_GMB_FLAG=0` agar flag `--disable-gpu-memory-buffer-video-frames` tidak ditambahkan.
 
+Selain itu, tab yang tidak menjawab CDP setelah crash GPU ditutup otomatis saat profil dibuka berikutnya (dengan tetap menyisakan minimal satu tab agar jendela tidak tertutup). Perilaku ini bisa dimatikan dengan menyetel `ANTIDETECT_REAP_DEAD_TABS=0`.
+
 ---
 
 ## Proxy dengan Autentikasi Gost
