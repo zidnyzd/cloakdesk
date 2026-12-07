@@ -158,8 +158,37 @@ def _journal_wait_seconds():
     return max(0.0, val)
 
 
+def _journal_max_age_seconds():
+    try:
+        val = float(os.environ.get("ANTIDETECT_JOURNAL_MAX_AGE", "120"))
+    except (TypeError, ValueError):
+        return 120.0
+    if val != val or val == float("inf"):
+        return 120.0
+    return max(0.0, val)
+
+
+def _blocking_cookie_journals(candidates, max_age):
+    # SQLite tidak menganggap journal 0 byte sebagai hot journal. Pada audit
+    # 483 profil lokal, 77 profil menyisakan Cookies-journal 0 byte yang akan
+    # memblokir pembukaan bila hanya dicek keberadaannya.
+    now = time.time()
+    blocking = []
+    for cand in candidates:
+        try:
+            st = cand.stat()
+        except OSError:
+            continue
+        if st.st_size <= 0:
+            continue
+        if (now - st.st_mtime) > max_age:
+            continue
+        blocking.append(cand)
+    return blocking
+
+
 def _wait_cookie_journal(profile_id, data_dir, timeout=None, force=False):
-    """Tahan pembukaan profil selama rollback journal SQLite cookie masih ada."""
+    """Tahan pembukaan profil selama hot rollback journal SQLite cookie masih aktif."""
     if force or os.environ.get("ANTIDETECT_SKIP_JOURNAL_GATE") == "1":
         return
     if not data_dir:
@@ -169,7 +198,9 @@ def _wait_cookie_journal(profile_id, data_dir, timeout=None, force=False):
         base / "Default" / "Cookies-journal",
         base / "Default" / "Network" / "Cookies-journal",
     )
-    if not any(cand.exists() for cand in candidates):
+    max_age = _journal_max_age_seconds()
+    blocking = _blocking_cookie_journals(candidates, max_age)
+    if not blocking:
         return
     if timeout is None:
         wait_limit = _journal_wait_seconds()
@@ -190,12 +221,16 @@ def _wait_cookie_journal(profile_id, data_dir, timeout=None, force=False):
         if remaining <= 0:
             break
         time.sleep(min(0.2, remaining))
-        if not any(cand.exists() for cand in candidates):
+        blocking = _blocking_cookie_journals(candidates, max_age)
+        if not blocking:
             return
-    if any(cand.exists() for cand in candidates):
+    blocking = _blocking_cookie_journals(candidates, max_age)
+    if blocking:
         rem = max(1, int(wait_limit) if wait_limit.is_integer() else int(wait_limit) + 1)
+        files = ", ".join(str(cand) for cand in blocking)
         raise LaunchError(
-            f"Flush cookie profil {profile_id} belum selesai setelah menunggu {wait_limit:.1f} detik. "
+            f"Flush cookie profil {profile_id} belum selesai (berkas journal: {files}) "
+            f"setelah menunggu {wait_limit:.1f} detik. "
             f"Harap tunggu {rem} detik lagi sebelum membuka ulang.",
             code=1010,
         )

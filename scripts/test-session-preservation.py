@@ -1730,6 +1730,157 @@ def t13_is_open_detects_dead_engine():
     launcher._open.clear()
 
 
+# --- Fase filter ukuran dan umur gerbang journal cookie ---
+
+
+def t14_journal_zero_size_ignored():
+    _setup_store()
+    pid = 1401
+    ddir = PROFILES_DIR / str(pid) / "data"
+    j1 = ddir / "Default" / "Cookies-journal"
+    j2 = ddir / "Default" / "Network" / "Cookies-journal"
+    j1.parent.mkdir(parents=True, exist_ok=True)
+    j2.parent.mkdir(parents=True, exist_ok=True)
+    j1.write_bytes(b"")
+    j2.write_bytes(b"")
+    raised = None
+    t0 = time.monotonic()
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("ANTIDETECT_SKIP_JOURNAL_GATE", None)
+        os.environ.pop("ANTIDETECT_JOURNAL_MAX_AGE", None)
+        try:
+            launcher._wait_cookie_journal(pid, ddir, timeout=0.5)
+        except Exception as err:
+            raised = err
+    elapsed = time.monotonic() - t0
+    ok = raised is None and elapsed < 0.3
+    check("t14_journal_zero_size_ignored", ok, f"raised={raised!r} elapsed={elapsed:.3f}")
+
+
+def t14_journal_stale_ignored():
+    _setup_store()
+    pid = 1402
+    ddir = PROFILES_DIR / str(pid) / "data"
+    jpath = ddir / "Default" / "Cookies-journal"
+    jpath.parent.mkdir(parents=True, exist_ok=True)
+    jpath.write_bytes(b"stale-journal")
+    old_ts = time.time() - 300
+    os.utime(jpath, (old_ts, old_ts))
+    raised = None
+    t0 = time.monotonic()
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("ANTIDETECT_SKIP_JOURNAL_GATE", None)
+        os.environ.pop("ANTIDETECT_JOURNAL_MAX_AGE", None)
+        try:
+            launcher._wait_cookie_journal(pid, ddir, timeout=0.5)
+        except Exception as err:
+            raised = err
+    elapsed = time.monotonic() - t0
+    ok = raised is None and elapsed < 0.3
+    check("t14_journal_stale_ignored", ok, f"raised={raised!r} elapsed={elapsed:.3f}")
+
+
+def t14_journal_fresh_blocks():
+    _setup_store()
+    pid = 1403
+    ddir = PROFILES_DIR / str(pid) / "data"
+    jpath = ddir / "Default" / "Cookies-journal"
+    jpath.parent.mkdir(parents=True, exist_ok=True)
+    jpath.write_bytes(b"fresh-journal")
+    err_code = None
+    err_msg = ""
+    t0 = time.monotonic()
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("ANTIDETECT_SKIP_JOURNAL_GATE", None)
+        os.environ.pop("ANTIDETECT_JOURNAL_MAX_AGE", None)
+        try:
+            launcher._wait_cookie_journal(pid, ddir, timeout=0.3)
+        except launcher.LaunchError as err:
+            err_code = getattr(err, "code", None)
+            err_msg = str(err)
+    elapsed = time.monotonic() - t0
+    ok = (
+        err_code == 1010
+        and str(jpath) in err_msg
+        and "detik" in err_msg.lower()
+        and elapsed >= 0.25
+    )
+    check(
+        "t14_journal_fresh_blocks",
+        ok,
+        f"code={err_code} elapsed={elapsed:.3f} msg={err_msg!r}",
+    )
+
+
+def t14_journal_fresh_then_gone():
+    _setup_store()
+    pid = 1404
+    ddir = PROFILES_DIR / str(pid) / "data"
+    jpath = ddir / "Default" / "Cookies-journal"
+    jpath.parent.mkdir(parents=True, exist_ok=True)
+    jpath.write_bytes(b"fresh-journal")
+
+    def remover():
+        time.sleep(0.4)
+        try:
+            jpath.unlink()
+        except OSError:
+            pass
+
+    worker = threading.Thread(target=remover)
+    raised = None
+    t0 = time.monotonic()
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("ANTIDETECT_SKIP_JOURNAL_GATE", None)
+        os.environ.pop("ANTIDETECT_JOURNAL_MAX_AGE", None)
+        worker.start()
+        try:
+            launcher._wait_cookie_journal(pid, ddir, timeout=2.0)
+        except Exception as err:
+            raised = err
+        finally:
+            worker.join(timeout=2.0)
+    elapsed = time.monotonic() - t0
+    ok = raised is None and not jpath.exists() and elapsed >= 0.35
+    check("t14_journal_fresh_then_gone", ok, f"raised={raised!r} elapsed={elapsed:.3f}")
+
+
+def t14_journal_stat_error_ignored():
+    _setup_store()
+    pid = 1405
+    ddir = PROFILES_DIR / str(pid) / "data"
+    jpath = ddir / "Default" / "Cookies-journal"
+    jpath.parent.mkdir(parents=True, exist_ok=True)
+    jpath.write_bytes(b"active-journal")
+    orig_stat = Path.stat
+    stat_hits = 0
+
+    def fake_stat(self, *args, **kwargs):
+        nonlocal stat_hits
+        if self == jpath:
+            stat_hits += 1
+            raise OSError("simulasi gagal stat")
+        return orig_stat(self, *args, **kwargs)
+
+    raised = None
+    t0 = time.monotonic()
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("ANTIDETECT_SKIP_JOURNAL_GATE", None)
+        os.environ.pop("ANTIDETECT_JOURNAL_MAX_AGE", None)
+        with mock.patch.object(Path, "stat", fake_stat):
+            try:
+                launcher._wait_cookie_journal(pid, ddir, timeout=0.5)
+            except Exception as err:
+                raised = err
+    elapsed = time.monotonic() - t0
+    ok = raised is None and stat_hits >= 1 and elapsed < 0.3
+    check(
+        "t14_journal_stat_error_ignored",
+        ok,
+        f"raised={raised!r} stat_hits={stat_hits} elapsed={elapsed:.3f}",
+    )
+
+
 def main():
     tests = [
         t1_ensure_injects_new, t1_alias_works, t1_idempotent_restore, t1_idempotent_restore_4_migration, t1_idempotent_restore_other_not_overwritten, t1_idempotent_restore_other_2_not_overwritten, t1_idempotent_no_change,
@@ -1763,6 +1914,9 @@ def main():
         t13_cooldown_file_written, t13_cooldown_persists_after_memory_reset,
         t13_cooldown_blocks_open_after_restart, t13_journal_gate_waits_until_gone,
         t13_journal_gate_raises_when_stuck, t13_is_open_detects_dead_engine,
+        t14_journal_zero_size_ignored, t14_journal_stale_ignored,
+        t14_journal_fresh_blocks, t14_journal_fresh_then_gone,
+        t14_journal_stat_error_ignored,
     ]
     for t in tests:
         try:
