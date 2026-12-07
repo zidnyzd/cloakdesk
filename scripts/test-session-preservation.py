@@ -1454,6 +1454,114 @@ def t11_reap_survives_network_error():
     check("t11_reap_survives_network_error_zero", closed == 0)
 
 
+def t12_vram_args_default():
+    _setup_store()
+    profile = {"id": 1201, "name": "Test VRAM Default", "seed": 1000001444}
+    expected = ("--disable-accelerated-2d-canvas",)
+    with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(
+        launcher, "_min_drm_vram_mib", return_value=2048
+    ):
+        os.environ.pop("ANTIDETECT_GPU_VRAM_GUARD", None)
+        direct = launcher._gpu_vram_args()
+        args = launcher.build_args(profile, 9222, app_args=["--extra-arg"])
+    check("t12_vram_args_default_direct", list(direct) == list(expected))
+    check("t12_vram_args_default_present", all(flag in args for flag in expected))
+    check(
+        "t12_vram_args_default_no_raster_flag",
+        "--disable-gpu-rasterization" not in direct and "--disable-gpu-rasterization" not in args,
+    )
+    check(
+        "t12_vram_args_default_before_app_args",
+        "--extra-arg" in args
+        and all(flag in args and args.index(flag) < args.index("--extra-arg") for flag in expected),
+    )
+
+
+def t12_vram_args_disabled():
+    _setup_store()
+    profile = {"id": 1202, "name": "Test VRAM Off", "seed": 1000001444}
+    expected = ("--disable-accelerated-2d-canvas",)
+    with mock.patch.dict(os.environ, {"ANTIDETECT_GPU_VRAM_GUARD": "0"}, clear=False), mock.patch.object(
+        launcher, "_min_drm_vram_mib", return_value=2048
+    ):
+        direct = launcher._gpu_vram_args()
+        args = launcher.build_args(profile, 9222)
+    check("t12_vram_args_disabled_direct", direct == [])
+    check("t12_vram_args_disabled_absent", all(flag not in args for flag in expected))
+
+
+def t12_vram_args_no_duplicate():
+    _setup_store()
+    f_canvas = "--disable-accelerated-2d-canvas"
+    profile_dup = {
+        "id": 1203,
+        "name": "Test VRAM Dup",
+        "seed": 1000001444,
+        "preference_config": {"startup_args": f"{f_canvas} --mute-audio"},
+    }
+    profile_other = {
+        "id": 1204,
+        "name": "Test VRAM Other",
+        "seed": 1000001444,
+        "preference_config": {"startup_args": "--mute-audio"},
+    }
+    with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(
+        launcher, "_min_drm_vram_mib", return_value=2048
+    ):
+        os.environ.pop("ANTIDETECT_GPU_VRAM_GUARD", None)
+        args_dup = launcher.build_args(profile_dup, 9222)
+        direct_dup = launcher._gpu_vram_args(profile_dup["preference_config"])
+        args_other = launcher.build_args(profile_other, 9222)
+        direct_other = launcher._gpu_vram_args(profile_other["preference_config"])
+    check(
+        "t12_vram_args_no_duplicate_existing",
+        args_dup.count(f_canvas) == 1 and direct_dup == [],
+    )
+    check(
+        "t12_vram_args_no_duplicate_other",
+        args_other.count(f_canvas) == 1 and direct_other == [f_canvas],
+    )
+
+
+def t12_vram_gate_small_total():
+    _setup_store()
+    profile = {"id": 1205, "name": "Test VRAM Small", "seed": 1000001444}
+    flag = "--disable-accelerated-2d-canvas"
+    with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(
+        launcher, "_min_drm_vram_mib", return_value=2048
+    ):
+        os.environ.pop("ANTIDETECT_GPU_VRAM_GUARD", None)
+        direct = launcher._gpu_vram_args({})
+        args = launcher.build_args(profile, 9222)
+    check("t12_vram_gate_small_total_active", direct == [flag] and flag in args)
+
+
+def t12_vram_gate_large_total():
+    _setup_store()
+    profile = {"id": 1206, "name": "Test VRAM Large", "seed": 1000001444}
+    flag = "--disable-accelerated-2d-canvas"
+    with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(
+        launcher, "_min_drm_vram_mib", return_value=8192
+    ):
+        os.environ.pop("ANTIDETECT_GPU_VRAM_GUARD", None)
+        direct = launcher._gpu_vram_args({})
+        args = launcher.build_args(profile, 9222)
+    check("t12_vram_gate_large_total_inactive", direct == [] and flag not in args)
+
+
+def t12_vram_gate_unknown_total():
+    _setup_store()
+    profile = {"id": 1207, "name": "Test VRAM Unknown", "seed": 1000001444}
+    flag = "--disable-accelerated-2d-canvas"
+    with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(
+        launcher, "_min_drm_vram_mib", return_value=None
+    ):
+        os.environ.pop("ANTIDETECT_GPU_VRAM_GUARD", None)
+        direct = launcher._gpu_vram_args({})
+        args = launcher.build_args(profile, 9222)
+    check("t12_vram_gate_unknown_total_active", direct == [flag] and flag in args)
+
+
 def main():
     tests = [
         t1_ensure_injects_new, t1_alias_works, t1_idempotent_restore, t1_idempotent_restore_4_migration, t1_idempotent_restore_other_not_overwritten, t1_idempotent_restore_other_2_not_overwritten, t1_idempotent_no_change,
@@ -1482,6 +1590,8 @@ def main():
         t10_gpu_flag_present, t10_gpu_flag_disabled, t10_gpu_flag_no_duplicate,
         t11_reap_skips_single_tab, t11_reap_closes_dead_tab, t11_reap_keeps_alive_tabs,
         t11_reap_disabled_env, t11_reap_survives_network_error,
+        t12_vram_args_default, t12_vram_args_disabled, t12_vram_args_no_duplicate,
+        t12_vram_gate_small_total, t12_vram_gate_large_total, t12_vram_gate_unknown_total,
     ]
     for t in tests:
         try:

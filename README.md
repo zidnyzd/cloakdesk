@@ -231,18 +231,20 @@ Indikator status pada bagian kanan topbar akan otomatis berubah menjadi hijau (*
 
 ## Stabilitas GPU pada Host Multi-GPU
 
-Pada host Linux dengan lebih dari satu GPU (misalnya iGPU aktif pada display bersama dGPU terpasang), CloakDesk secara bawaan mengaktifkan dua variabel lingkungan kunci Mesa dan satu flag Chromium saat membuka profil:
+Pada host Linux dengan lebih dari satu GPU (misalnya iGPU aktif pada display bersama dGPU terpasang), CloakDesk secara bawaan mengaktifkan dua variabel lingkungan kunci Mesa dan hingga dua flag Chromium saat membuka profil:
 
 - `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json` (diisi bila berkas tersedia dan belum ditetapkan pengguna)
 - `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json` (diisi bila berkas tersedia dan belum ditetapkan pengguna)
 - `--disable-gpu-memory-buffer-video-frames` (ditambahkan ke argumen engine tanpa duplikasi)
+- `--disable-accelerated-2d-canvas` (ditambahkan tanpa duplikasi melalui gerbang VRAM saat total VRAM perangkat display terkecil dari `/sys/class/drm/card*/device/mem_info_vram_total` kurang dari atau sama dengan 3072 MiB, atau saat tidak ada berkas VRAM yang terbaca)
 
-Pengaturan bawaan ini mencegah kegagalan alokasi buffer `gbm_bo_import`, crash proses GPU berulang (`exit_code=8704`), dan fallback ke `--disable-gpu-compositing` yang menyebabkan tab terhenti pada halaman berat.
+Pengaturan bawaan ini mencegah kegagalan alokasi buffer `gbm_bo_import`, crash proses GPU berulang (`exit_code=8704`), dan fallback ke `--disable-gpu-compositing` yang menyebabkan tab terhenti pada halaman berat. Pada verifikasi reproduksi pemicu dengan tab canvas dibuat terlihat (`Page.bringToFront`) dan 6 canvas 4096x4096 dialokasikan, `baseline` mengalami crash 1 dari 3 percobaan (1 kejadian `gbm_bo_import` dan 1 `exit_code=8704`), sedangkan tanpa alokasi canvas pada tab yang sama tercatat 0 kejadian. Dengan `--disable-accelerated-2d-canvas` saja tercatat 0 kejadian pada 3 percobaan untuk stressor yang sama. Rasterisasi GPU tetap dibiarkan aktif karena tidak diperlukan untuk menghindari jalur yang gagal, sementara pada profil nyata situs seperti `subq.ai` memakai canvas berukuran moderat (1852x789).
 
 Untuk menonaktifkan penguncian ini tanpa mengubah kode:
 
 - Setel `ANTIDETECT_GPU_ENV_LOCK=0` agar variabel lingkungan EGL dan Vulkan tidak diubah.
 - Setel `ANTIDETECT_GPU_GMB_FLAG=0` agar flag `--disable-gpu-memory-buffer-video-frames` tidak ditambahkan.
+- Setel `ANTIDETECT_GPU_VRAM_GUARD=0` agar flag `--disable-accelerated-2d-canvas` tidak ditambahkan meski gerbang VRAM 3072 MiB terpenuhi.
 
 Selain itu, tab yang tidak menjawab CDP setelah crash GPU ditutup otomatis saat profil dibuka berikutnya (dengan tetap menyisakan minimal satu tab agar jendela tidak tertutup). Perilaku ini bisa dimatikan dengan menyetel `ANTIDETECT_REAP_DEAD_TABS=0`.
 

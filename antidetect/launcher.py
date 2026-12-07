@@ -1,4 +1,5 @@
 """Launch, track and stop Chromium processes, one per profile."""
+import glob
 import json
 import mmap
 import os
@@ -43,6 +44,9 @@ GPU_ENV_LOCKS = (
     ("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/radeon_icd.json"),
 )
 GPU_GMB_FLAG = "--disable-gpu-memory-buffer-video-frames"
+GPU_VRAM_FLAGS = ("--disable-accelerated-2d-canvas",)
+GPU_VRAM_GUARD_MAX_MIB = 3072
+GPU_VRAM_SYSFS_GLOB = "/sys/class/drm/card*/device/mem_info_vram_total"
 DISABLE_SPOOFING_VALUES = ("font", "audio", "canvas", "clientrects", "gpu")
 # Hanya dua dari lima nilai yang terukur mengubah apa pun di engine 150.
 # font, audio, dan clientrects diterima engine lalu diabaikan diam-diam.
@@ -849,6 +853,41 @@ def _gpu_flag_args(preferences=None):
     return [GPU_GMB_FLAG]
 
 
+def _min_drm_vram_mib():
+    totals = []
+    for path in sorted(glob.glob(GPU_VRAM_SYSFS_GLOB)):
+        try:
+            value = int(Path(path).read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            continue
+        if value > 0:
+            totals.append(value)
+    if not totals:
+        return None
+    return min(totals) / (1024 * 1024)
+
+
+def _gpu_vram_args(preferences=None):
+    # Pindahkan canvas 2D ke CPU saat VRAM display terkecil <= 3072 MiB (atau
+    # tidak diketahui) agar alokasi canvas tidak memicu gbm_bo_import dan
+    # exit_code=8704. Uji 6 canvas 4096x4096: crash 1 dari 3 percobaan baseline,
+    # 0 dari 3 percobaan dengan flag ini. Canvas subq.ai 1852x789, dan
+    # rasterisasi GPU tetap aktif karena tidak diperlukan untuk mencegah crash.
+    if os.environ.get("ANTIDETECT_GPU_VRAM_GUARD", "1") == "0":
+        return []
+    min_vram_mib = _min_drm_vram_mib()
+    if min_vram_mib is not None and min_vram_mib > GPU_VRAM_GUARD_MAX_MIB:
+        return []
+    existing = []
+    if isinstance(preferences, dict):
+        try:
+            existing = parse_startup_args(preferences.get("startup_args"))
+        except PreferenceError:
+            existing = []
+    existing_names = {arg.split("=", 1)[0] for arg in existing}
+    return [flag for flag in GPU_VRAM_FLAGS if flag.split("=", 1)[0] not in existing_names]
+
+
 def _proxy_spec(profile):
     proxy = validate_proxy(profile.get("proxy_config") or {})
     proxy_type = str(proxy.get("proxy_type") or "direct").lower()
@@ -1053,7 +1092,7 @@ def build_args(profile, port, app_args=None, proxy_arg=None, data_dir=None):
     existing_flags = {a.split("=", 1)[0] for a in args} | {
         a.split("=", 1)[0] for a in extra_app_args
     }
-    for flag in _gpu_flag_args(preferences):
+    for flag in (*_gpu_flag_args(preferences), *_gpu_vram_args(preferences)):
         flag_name = flag.split("=", 1)[0]
         if flag_name not in existing_flags:
             args.append(flag)
